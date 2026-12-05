@@ -80,7 +80,12 @@ function projectedTotal(g: Game): number {
   if (m === 0) return g.visits;
   const { a, b } = robustFit(seg);
   const fitEnd = Math.max(1, Math.exp(a + b * (m - 1)) - 1);
-  const slope = Math.max(-0.03, Math.min(0.12, b));
+  // A trend fitted to fewer than 4 live days is two or three noisy points:
+  // its slope is not evidence of 12%/day growth. Cap it at 5%/day so a
+  // two-day jump cannot project a 30-day explosion (this was p02's failure:
+  // two 2-day-old games outranked the real breakout on a 2-point slope).
+  let slope = Math.max(-0.03, Math.min(0.12, b));
+  if (m < 4) slope = Math.min(slope, 0.05);
   let total = g.visits;
   for (let k = 1; k <= 30; k++) {
     total += fitEnd * Math.exp(slope * k * Math.pow(0.5, k / 20));
@@ -107,8 +112,8 @@ function platformRatio(games: Game[]): number {
 }
 
 function main(): void {
-  const inDir = "/input";
-  const outDir = "/output";
+  const inDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
   const files = fs.readdirSync(inDir).filter((f) => f.endsWith(".in"));
   if (files.length === 0) return;
   const inFile = files[0];

@@ -19,7 +19,9 @@ ranked shortlist of at most 10 game ids (`/output/<id>.out`): the games under
    the game's true level and growth.
 2. **Decaying projection.** The next 30 days are projected from the fitted
    end level with the growth rate decaying (20-day half-life) and the slope
-   capped, so launch ramps do not explode into absurd totals.
+   capped, so launch ramps do not explode into absurd totals. A trend fitted
+   to fewer than 4 live days gets a stricter slope cap (5%/day): two or three
+   noisy points are not evidence of sustained 12%/day growth.
 3. **Staying power.** The projection is scaled by the favorites share and
    the average session length, which predict whether growth lasts.
 4. **Adaptive list length.** Only games projecting at least 80,000 visits
