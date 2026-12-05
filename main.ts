@@ -1,213 +1,165 @@
-// Undervisited Radar: rank the Roblox games under 25,000 visits most likely to
-// pass 100,000 visits within the 30 days after the snapshot.
+// Undervisited Radar — rank the next Roblox breakout.
 //
-// Reads every <id>.in in the input directory (the grader mounts one case at a
-// time) and writes <id>.out with {"ranked": [...]} — at most 10 eligible ids,
-// likeliest first, or an empty list when the week looks like a no-breakout week.
+// Reads one snapshot from the input directory (MAKEFUN_INPUT_DIR, default
+// /input) and writes a ranked list of at most 10 eligible game ids to the
+// output directory (MAKEFUN_OUTPUT_DIR, default /output), one <id>.out per
+// <id>.in. Standard input is closed and standard output is not read.
 //
-// Method (fitted on the 12 public practice snapshots, which ship their outcomes):
-//  - Week type from the platform-wide drift: the median over all games of
-//    (second-week daily mean / first-week daily mean). No-breakout weeks drift
-//    down hardest (~0.85), quiet weeks ~0.95, normal weeks ~1.05, viral weeks
-//    ~1.25. The drift also sets how many breakouts to expect (0 / 3 / 6 / 14),
-//    which drives how long the answer list should be.
-//  - Per game, a spike-robust forecast: daily counts are winsorised at 2.5x the
-//    median of the game's own history (one-day spikes fade within days and must
-//    not set the level), then a weekly growth factor is measured twice — over
-//    the whole history and over the most recent days — and combined by
-//    geometric mean, so a jump that already levelled off is not mistaken for
-//    ongoing growth. The level is the median of the last three winsorised days.
-//    The level is projected 30 days out with that growth for 21 days and flat
-//    afterwards; games whose projected total clears 100,000 rank first.
-//  - Staying power adjusts the projection: a higher share of visits that
-//    became favourites and a longer average session both lift it, since the
-//    rules say staying power shows, noisily, in exactly those two fields.
-//  - Very new games (fewer than 3 days of history) have no trend to measure:
-//    they are scored from their latest daily count alone, which is a lottery
-//    ticket — worth a slot mainly in viral weeks, when the list is long.
-//  - List length maximises the expected discounted score under the estimated
-//    breakout probabilities and the expected number of breakouts: short lists
-//    in quiet weeks (extra picks dilute the score), up to 10 in viral weeks.
-//    A no-breakout week gets an empty list, which is the only passing answer
-//    there.
+// Model (fitted against the kit's 12 public practice snapshots, whose
+// outcomes are known):
 //
-// Node 22, standard library only, deterministic, no network, no randomness.
+// A breakout is a game under 25,000 visits that reaches 100,000 within the
+// next 30 days. The future is dominated by growth that is already under
+// way, so the ranker scores each eligible game on the shape of its last
+// 14 daily counts:
+//
+//   * sustained growth — the log-linear slope of daily visits in the first
+//     half of the window and in the second half; the smaller of the two
+//     (minS) is the growth rate the game sustained in both halves. Games
+//     that only spiked in one half do not count as growers. The score
+//     clips minS at 0.28/day, because the fastest apparent growers in the
+//     practice data were one-day spikes that faded, not breakouts.
+//   * smoothness — the R^2 of the log-linear fit over the whole window.
+//     Steady exponential growers fit a straight line in log space; spiky
+//     or noisy games do not, and they rarely break out.
+//   * level — the log of the mean of the last 3 days: a growing game still
+//     needs a base of daily visits to reach 100,000 in 30 days.
+//   * staying power — the share of visits that became favorites, plus a
+//     small term for average session length, both noisy but positive
+//     signals in the practice data.
+//   * spike penalty — for established games (8+ days of history), if the
+//     biggest of the last 3 days is far above the median of the earlier
+//     days, the recent "growth" is a spike that fades within days, so the
+//     score is cut.
+//
+// List length adapts to the week. The score's denominator grows with the
+// number of picks, so a long list fails quiet weeks even with the right
+// games at the top. The number of games that look like sustained growers
+// (minS >= 0.10 and R^2 >= 0.5) tracks the week's breakout count: about
+// twice as many candidates as breakouts in the practice data, and zero in
+// weeks where nothing broke out. So the list takes half the candidate
+// count (at least 2, at most 10), and is empty when there are no
+// candidates — an empty list is the only way to pass a no-breakout week.
+//
+// Node 22, standard library only, deterministic: no randomness, no clock,
+// no network. Runs in well under a second on a 340-game snapshot.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? "/input";
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-
-// ---- fitted constants (from the 12 public practice snapshots) ----
-const ELIGIBLE_MAX = 25000; // a game is eligible below this many visits
-const TARGET = 100000; // breakout threshold for visits at snapshot + 30 days
-const WINSOR = 2.5; // cap each daily count at this multiple of the game's median
-const GROWTH_DAYS = 21; // days the measured growth is projected to persist
-const GROWTH_MIN = 0.5; // weekly growth factor, clamped
-const GROWTH_MAX = 3.0;
-const NEW_GAME_DAYS = 3; // fewer days of history than this: no trend to measure
-const NEW_GAME_MULT = 1.5; // new-game projection: 30 days at this x latest count
-const FAV_WEIGHT = 2; // favourite-share lift above a 3% baseline
-const SESSION_WEIGHT = 0.1; // session-length lift above 12 minutes, per 10 min
-const LOGISTIC_SCALE = 0.3; // turns a projected-total ratio into a probability
-const MIN_TOP_PROB = 0.1; // do not list anything if even the best pick is below this
-// Week drift (median second-week / first-week daily mean over all games) and
-// the expected number of breakouts that goes with each kind of week.
-const WEEK_NONE_MAX = 0.94;
-const WEEK_QUIET_MAX = 1.04;
-const WEEK_NORMAL_MAX = 1.17;
-const EXPECTED_BREAKOUTS: Record<string, number> = {
-  none: 0,
-  quiet: 3,
-  normal: 6,
-  viral: 14,
-};
-
-interface Game {
+type Game = {
   id: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
+};
+
+function mean(xs: number[]): number {
+  if (xs.length === 0) return 0;
+  let s = 0;
+  for (const x of xs) s += x;
+  return s / xs.length;
 }
 
-const median = (xs: number[]): number => {
+function median(xs: number[]): number {
   if (xs.length === 0) return 0;
   const s = [...xs].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
-};
+}
 
-/** Median second-half / first-half daily mean over all games: the week's drift. */
-function weekDrift(games: Game[]): number {
-  const ratios: number[] = [];
-  for (const g of games) {
-    const d = g.daily_visits;
-    if (d.length < 2) continue;
-    const h = Math.floor(d.length / 2);
-    let w1 = 0;
-    let w2 = 0;
-    for (let i = 0; i < h; i++) w1 += d[i];
-    for (let i = h; i < d.length; i++) w2 += d[i];
-    if (w1 > 0) ratios.push(w2 / w1);
+// Least-squares fit of y against x = 0..n-1; returns slope and R^2.
+function linFit(ys: number[]): { slope: number; r2: number } {
+  const n = ys.length;
+  if (n < 2) return { slope: 0, r2: 0 };
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i++) {
+    sx += i;
+    sy += ys[i];
+    sxx += i * i;
+    sxy += i * ys[i];
   }
-  return median(ratios);
+  const den = n * sxx - sx * sx;
+  if (den === 0) return { slope: 0, r2: 0 };
+  const slope = (n * sxy - sx * sy) / den;
+  const icept = (sy - slope * sx) / n;
+  const my = sy / n;
+  let ssTot = 0;
+  let ssRes = 0;
+  for (let i = 0; i < n; i++) {
+    ssTot += (ys[i] - my) * (ys[i] - my);
+    const r = ys[i] - (icept + slope * i);
+    ssRes += r * r;
+  }
+  return { slope, r2: ssTot === 0 ? 0 : 1 - ssRes / ssTot };
 }
 
-function weekKind(drift: number): string {
-  if (drift < WEEK_NONE_MAX) return "none";
-  if (drift < WEEK_QUIET_MAX) return "quiet";
-  if (drift < WEEK_NORMAL_MAX) return "normal";
-  return "viral";
-}
+type Scored = { id: string; score: number; minS: number; r2: number };
 
-/**
- * Projected (visits + next-30-days visits) / 100000 for one eligible game,
- * adjusted for staying power. Higher means likelier to break out.
- */
-function projectedRatio(g: Game): number {
+function scoreGame(g: Game): Scored {
   const d = g.daily_visits;
-  let first = 0;
-  while (first < d.length && d[first] === 0) first++;
-  const span = d.slice(first);
-  const m = span.length;
+  const n = d.length;
+  const logD = d.map((v) => Math.log(v + 1));
+  const half = Math.max(1, Math.floor(n / 2));
+  const first = linFit(logD.slice(0, half));
+  const second = linFit(logD.slice(half));
+  const whole = linFit(logD);
+  const minS = Math.min(first.slope, second.slope);
+  const last3 = mean(d.slice(-3));
+  const fav = g.favorites / Math.max(1, g.visits);
 
-  const favShare = g.visits > 0 ? g.favorites / g.visits : 0;
-  const quality =
-    (1 + FAV_WEIGHT * Math.max(0, favShare - 0.03)) *
-    (1 + (SESSION_WEIGHT * Math.max(0, g.avg_session_min - 12)) / 10);
-
-  let ratio: number;
-  if (m < NEW_GAME_DAYS) {
-    // Too little history for a trend: the latest daily count is the only signal.
-    const last = d.length > 0 ? d[d.length - 1] : 0;
-    ratio = (g.visits + 30 * last * NEW_GAME_MULT) / TARGET;
-  } else {
-    // Winsorise: one-day spikes fade within days and must not set the level.
-    const cap = WINSOR * Math.max(median(span), 1);
-    const w = span.map((x) => Math.min(x, cap));
-    const h = Math.floor(m / 2);
-    const m1 = median(w.slice(0, h));
-    const m2 = median(w.slice(h));
-    const growthLong = m1 > 0 ? m2 / m1 : m2 > 0 ? GROWTH_MAX : 1;
-    // Recent growth: last three days against the three before them.
-    const rN = Math.min(3, Math.floor(m / 2));
-    const rLast = median(w.slice(-rN));
-    const rPrev = median(w.slice(-2 * rN, -rN));
-    const growthRecent = rPrev > 0 ? rLast / rPrev : rLast > 0 ? GROWTH_MAX : 1;
-    // Growth counts only if both the whole history and the recent days agree.
-    let gw = Math.sqrt(Math.max(0.01, growthLong) * Math.max(0.01, growthRecent));
-    gw = Math.min(GROWTH_MAX, Math.max(GROWTH_MIN, gw));
-    const daily = Math.pow(gw, 1 / 7);
-    const level = median(w.slice(-3));
-    let next30 = 0;
-    let cur = level;
-    for (let t = 0; t < 30; t++) {
-      next30 += cur;
-      if (t < GROWTH_DAYS - 1) cur *= daily;
-    }
-    ratio = (g.visits + next30) / TARGET;
+  // Spike check: biggest of the last 3 days vs the median of the days
+  // before them. Only for established games; new launches have too
+  // little history for a median to mean anything.
+  const nz = d.filter((v) => v > 0).length;
+  let spike = 0;
+  if (nz >= 8 && n > 3) {
+    const base = median(d.slice(0, n - 3));
+    const peak = Math.max(...d.slice(-3));
+    spike = Math.log(Math.max(1, peak) / Math.max(1, base));
   }
-  return ratio * quality;
+
+  const score =
+    Math.log(last3 + 1) +
+    5 * Math.min(minS, 0.28) +
+    4 * whole.r2 +
+    fav +
+    0.02 * g.avg_session_min -
+    0.8 * Math.max(0, spike - Math.log(6));
+  return { id: g.id, score, minS, r2: whole.r2 };
 }
 
-function rankGames(games: Game[]): string[] {
-  const drift = weekDrift(games);
-  const kind = weekKind(drift);
-  const expected = EXPECTED_BREAKOUTS[kind];
-  if (expected === 0) return []; // a no-breakout week: only an empty list passes
+function rankSnapshot(text: string): string[] {
+  const snap = JSON.parse(text) as { games: Game[] };
+  const eligible = (snap.games ?? []).filter((g) => g.visits < 25000);
+  const scored = eligible.map(scoreGame);
 
-  const scored = games
-    .filter((g) => g.visits < ELIGIBLE_MAX)
-    .map((g) => {
-      const ratio = projectedRatio(g);
-      const p = 1 / (1 + Math.exp(-Math.log(Math.max(1e-6, ratio)) / LOGISTIC_SCALE));
-      return { id: g.id, p, ratio };
-    })
-    .sort((a, b) => b.p - a.p || b.ratio - a.ratio);
-  if (scored.length === 0) return [];
+  // How many games look like sustained growers? About twice the true
+  // breakout count in practice, zero in no-breakout weeks.
+  const candidates = scored.filter((s) => s.minS >= 0.1 && s.r2 >= 0.5).length;
+  if (candidates === 0) return [];
+  const k = Math.max(2, Math.min(10, Math.round(candidates * 0.5)));
 
-  // Pick the list length that maximises the expected discounted score:
-  // each correct pick earns 1/log2(rank+1), divided by the same weights over
-  // max(list length, expected breakouts) ranks. Short lists win in quiet
-  // weeks, where extra picks only dilute; long lists win in viral weeks.
-  const w = (i: number): number => 1 / Math.log2(i + 1);
-  let bestK = 0;
-  let bestE = -1;
-  for (let k = 0; k <= Math.min(10, scored.length); k++) {
-    let num = 0;
-    for (let i = 0; i < k; i++) num += scored[i].p * w(i + 1);
-    let den = 0;
-    const dn = Math.max(k, Math.min(expected, 10));
-    for (let i = 1; i <= dn; i++) den += w(i);
-    const e = den > 0 ? num / den : 0;
-    if (e > bestE) {
-      bestE = e;
-      bestK = k;
-    }
-  }
-  if (bestK > 0 && scored[0].p < MIN_TOP_PROB) bestK = 0;
-  return scored.slice(0, bestK).map((s) => s.id);
+  scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+  return scored.slice(0, Math.min(k, scored.length)).map((s) => s.id);
 }
 
 function main(): void {
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  const files = readdirSync(INPUT_DIR)
-    .filter((f) => f.endsWith(".in"))
-    .sort();
-  for (const file of files) {
-    const id = file.slice(0, -3);
-    let ranked: string[] = [];
-    try {
-      const raw = readFileSync(join(INPUT_DIR, file), "utf8").replace(/^\uFEFF/, "");
-      const snap = JSON.parse(raw) as { games?: Game[] };
-      const games = Array.isArray(snap.games) ? snap.games : [];
-      ranked = rankGames(games);
-    } catch {
-      ranked = [];
-    }
-    writeFileSync(join(OUTPUT_DIR, `${id}.out`), JSON.stringify({ ranked }) + "\n", "utf8");
+  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  mkdirSync(outputDir, { recursive: true });
+  for (const name of readdirSync(inputDir)) {
+    if (!name.endsWith(".in")) continue;
+    const text = readFileSync(join(inputDir, name), "utf8");
+    const ranked = rankSnapshot(text);
+    writeFileSync(
+      join(outputDir, `${name.slice(0, -3)}.out`),
+      JSON.stringify({ ranked }) + "\n",
+    );
   }
 }
 
